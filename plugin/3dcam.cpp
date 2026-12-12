@@ -33,8 +33,11 @@ constexpr float kDist = 45.0f;           // default camera-to-pivot distance (wo
 constexpr float kPitch = 22.0f;          // default pitch (deg)
 // Pad-only view range. The stick position picks a point inside this range; the
 // mouse keeps the original -85..60 limits and is not involved in this mapping.
-constexpr float kPadPMin = -85.0f, kPadPMax = 60.0f;   // match the upstream mouse limits
-constexpr float kPadU0 = (kPitch - kPadPMin) / (kPadPMax - kPadPMin);
+constexpr float kPadPMin = -27.0f, kPadPMax = 47.0f;   // pad pitch range (both ends measured in game)
+// Pad distance follows a straight line through the two measured stops.
+constexpr float kPadDistMin = 3.5f;
+constexpr float kPadPA = -27.0f, kPadDA = 3.5f;
+constexpr float kPadPB =  22.0f, kPadDB = 45.0f;
 constexpr float kHeight = 6.0f;          // pivot lift above the ground look-at point (world up)
 constexpr float kShadowSlope = 0.5f;     // min downward slope of shadow-fit rays
 constexpr bool  kWheelSwallow = true;    // don't pass the wheel to the game while on
@@ -358,8 +361,9 @@ void PollGamepad() {
         }
         if (fabsf(ry) > 0.15f) {   // absolute: the stick position selects a point in the pad range
             const float u = std::clamp((1.0f - ry) * 0.5f, 0.0f, 1.0f);
-            g_pitch.store(kPadPMin + u * (kPadPMax - kPadPMin));
-            g_dist.store(kDist * powf(12.0f, u - kPadU0));
+            const float pitch = kPadPMin + u * (kPadPMax - kPadPMin);
+            g_pitch.store(pitch);
+            g_dist.store(std::max(kPadDistMin, kPadDA + (pitch - kPadPA) * (kPadDB - kPadDA) / (kPadPB - kPadPA)));
             changed = true;
         }
         if (changed) g_gen.fetch_add(1);
