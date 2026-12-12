@@ -9,6 +9,9 @@
 // Current plugin ABI: the agreement on data layout and calls between a DLL and the loader.
 #define D2RL_PLUGIN_ABI_VERSION     5
 
+// Compatibility alias: this plugin source was written against the older spelling.
+#define D2RL_PLUGIN_API_VERSION     D2RL_PLUGIN_ABI_VERSION
+
 // Plugin ABI 3 introduced execution roles. ABI 2 plugins default to Shared.
 #define D2RL_PLUGIN_ROLES_ABI_VERSION 3
 

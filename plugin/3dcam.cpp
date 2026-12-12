@@ -30,7 +30,7 @@ namespace {
 // Defaults
 constexpr float kFov = 60.0f;            // perspective vertical FOV (deg)
 constexpr float kDist = 45.0f;           // default camera-to-pivot distance (world units); the wheel changes it
-constexpr float kPitch = 22.0f;          // default pitch (deg), as upstream
+constexpr float kPitch = 22.0f;          // default pitch (deg)
 // Pad-only view range. The stick position picks a point inside this range; the
 // mouse keeps the original -85..60 limits and is not involved in this mapping.
 constexpr float kPadPMin = -85.0f, kPadPMax = 60.0f;   // match the upstream mouse limits
@@ -275,7 +275,7 @@ LRESULT CALLBACK MouseProc(int code, WPARAM w, LPARAM l) {
             float yaw = g_yaw.load() + dx * 0.25f;
             yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
             g_yaw.store(yaw);
-            g_pitch.store(std::clamp(g_pitch.load() + dy * 0.15f, -85.0f, 60.0f));   // original mouse limits
+            g_pitch.store(std::clamp(g_pitch.load() + dy * 0.15f, -85.0f, 60.0f));
             g_gen.fetch_add(1);
         }
     } else if (code == HC_ACTION && w == WM_MBUTTONUP) g_mmbDown = false;
@@ -284,15 +284,16 @@ LRESULT CALLBACK MouseProc(int code, WPARAM w, LPARAM l) {
 
 bool g_hooksOk = false;
 
+void ResetView() {
+    g_yaw.store(0.0f);
+    g_pitch.store(kPitch);
+    g_dist.store(kDist);
+}
+
 const char* Toggle() {
     if (!g_hooksOk) return "3dcam: unavailable - the camera hooks did not install (see log)";
     const bool on = !g_enabled.load();
     g_enabled.store(on);
-    if (!on) {   // reset so the next F12 starts from the stock view again
-        g_yaw.store(0.0f);
-        g_pitch.store(kPitch);
-        g_dist.store(kDist);
-    }
     g_gen.fetch_add(1);
     if (on && !g_master.load()) return "3dcam ON - waiting for the world camera (enter a game)";
     return on ? "3dcam ON (mouse wheel = zoom, middle mouse drag = orbit)" : "3dcam OFF";
@@ -384,6 +385,10 @@ DWORD WINAPI MouseThread(void*) {
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.message == WM_TIMER) {
             PollGamepad();
+            static bool wasEnabled = false;
+            const bool nowEnabled = g_enabled.load();
+            if (wasEnabled && !nowEnabled) ResetView();
+            wasEnabled = nowEnabled;
             const bool f12 = GameFocused() && (GetAsyncKeyState(VK_F12) & 0x8000);
             if (f12 && !f12Was && g_ctx) g_ctx->LogInfo(Toggle());
             f12Was = f12;
@@ -403,7 +408,7 @@ DWORD WINAPI MouseThread(void*) {
 }  // namespace
 
 static const PluginInfo g_info = {
-    PluginInfoSize, D2RL_PLUGIN_ABI_VERSION, "d2r-3d-3dcam", "3dcam", "1.0.0", "Tandanu",
+    PluginInfoSize, D2RL_PLUGIN_API_VERSION, "d2r-3d-3dcam", "3dcam", "1.0.0", "Tandanu",
     "Perspective 3D camera with orbit, zoom, corrected targeting and shadow fit. Press F12 to enable.",
     PluginFlags::Shared | PluginFlags::NativeHooks, {0, 0, 0, 0},
 };
