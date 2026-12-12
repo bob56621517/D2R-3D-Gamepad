@@ -59,6 +59,7 @@ XInputGetStateFn g_origXInput = nullptr;
 DWORD g_lastPadTick = 0;
 std::atomic<float> g_padT{kPadT0};
 bool g_padArmed = false;   // true after the stick moved the knob and until it settles
+std::atomic<float> g_camPitch0{0.0f};   // stock camera pitch read from the live view matrix
 const char* g_padDiag = "not attempted";
 
 constexpr uint64_t RVA_CAMCOPY = 0x7BBDA0, RVA_COPY_CALL = 0x7BDA2E;   // camera operator=
@@ -187,6 +188,11 @@ uintptr_t HookGetProj(uintptr_t cam) {
 
 void HookViewRebuild(uintptr_t cam) {
     OrigViewRebuild(cam);
+    if (cam) {   // diagnostic: stock camera pitch from the view the game just built
+        const float* v = (const float*)(cam + C_VIEW);
+        const float fl = sqrtf(v[8] * v[8] + v[9] * v[9] + v[10] * v[10]);
+        if (fl > 1e-6f) g_camPitch0.store(asinf(std::clamp(-v[9] / fl, -1.0f, 1.0f)) * 57.2957795f);
+    }
     if (!cam || !g_enabled.load()) return;
     AcquireSRWLockExclusive(&g_camLock);
     Cam* c = FindCam(cam);
@@ -397,8 +403,9 @@ void PollGamepad() {
     if (g_ctx && now - lastPadLog > 1500) {
         lastPadLog = now;
         char b[128];
-        snprintf(b, sizeof b, "pad: ry=%.2f t=%.3f pitch=%.1f dist=%.1f",
-                 ry, g_padT.load(), g_pitch.load(), g_dist.load());
+        snprintf(b, sizeof b, "pad: ry=%.2f t=%.3f pitch=%.1f abs=%.1f dist=%.1f cam0=%.1f",
+                 ry, g_padT.load(), g_pitch.load(), g_camPitch0.load() + g_pitch.load(),
+                 g_dist.load(), g_camPitch0.load());
         g_ctx->LogInfo(b);
     }
 }
