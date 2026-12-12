@@ -59,6 +59,11 @@ XInputGetStateFn g_origXInput = nullptr;
 DWORD g_lastPadTick = 0;
 std::atomic<float> g_padT{kPadT0};
 bool g_padArmed = false;   // true after the stick moved the knob and until it settles
+bool g_uiMode = false;     // menu open (ESC/Menu toggles, B closes); pause stick remapping while open
+bool g_menuWas = false;
+bool g_bWas = false;
+bool g_escWas = false;
+bool g_mouseWas = false;
 std::atomic<float> g_camPitch0{0.0f};   // stock camera pitch read from the live view matrix
 const char* g_padDiag = "not attempted";
 
@@ -328,6 +333,7 @@ DWORD WINAPI HookXInputGetState(DWORD idx, XINPUT_STATE* st) {
     if (!g_origXInput) return ERROR_DEVICE_NOT_CONNECTED;
     const DWORD r = g_origXInput(idx, st);
     if (r != ERROR_SUCCESS || !st || idx != 0 || !g_enabled.load()) return r;
+    if (g_uiMode) return r;   // menu navigation: leave the sticks untouched
     // The game uses the right stick's Y for its own zoom; it fights the 3D camera.
     st->Gamepad.sThumbRY = 0;
     const float yaw = g_yaw.load() * 3.14159265358979f / 180.0f;
@@ -373,8 +379,53 @@ void PollGamepad() {
     g_lastPadTick = now;
     const float rx = (float)st.Gamepad.sThumbRX / 32767.0f;
     const float ry = (float)st.Gamepad.sThumbRY / 32767.0f;
+    const bool menuDown = (st.Gamepad.wButtons & XINPUT_GAMEPAD_START) != 0;
+    const bool bDown = (st.Gamepad.wButtons & XINPUT_GAMEPAD_B) != 0;
+    const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    const bool mouseDown = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
+    if ((menuDown && !g_menuWas) || (escDown && !g_escWas)) g_uiMode = !g_uiMode;
+    if (bDown && !g_bWas && g_uiMode) g_uiMode = false;
+    if (mouseDown && !g_mouseWas && g_uiMode) g_uiMode = false;   // clicking closes the menu
+    g_menuWas = menuDown;
+    g_bWas = bDown;
+    g_escWas = escDown;
+    g_mouseWas = mouseDown;
     if (g_enabled.load()) {
         bool changed = false;
+        const float lx = (float)st.Gamepad.sThumbLX / 32767.0f;
+        const float ly = (float)st.Gamepad.sThumbLY / 32767.0f;
+        if (!g_uiMode && lx * lx + ly * ly > 0.15f * 0.15f) {   // forward-right: camera follows at half the right-stick speed
+            const float ang = atan2f(lx, ly) * 57.2957795f;   // 0 = forward, clockwise
+            if (ang >= 20.0f && ang <= 70.0f) {   // forward-right: clockwise, peak at 45, smoothstep
+                const float d = 1.0f - fabsf(ang - 45.0f) / 25.0f;
+                const float k = d * d * (3.0f - 2.0f * d);
+                float yaw = g_yaw.load() + 70.0f * k * dt;
+                yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
+                g_yaw.store(yaw);
+                changed = true;
+            } else if (ang >= 110.0f && ang <= 160.0f) {   // back-right: counter-clockwise, peak at 135
+                const float d = 1.0f - fabsf(ang - 135.0f) / 25.0f;
+                const float k = d * d * (3.0f - 2.0f * d);
+                float yaw = g_yaw.load() - 70.0f * k * dt;
+                yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
+                g_yaw.store(yaw);
+                changed = true;
+            } else if (ang >= -70.0f && ang <= -20.0f) {   // mirror: forward-left, counter-clockwise, peak at -45
+                const float d = 1.0f - fabsf(ang + 45.0f) / 25.0f;
+                const float k = d * d * (3.0f - 2.0f * d);
+                float yaw = g_yaw.load() - 70.0f * k * dt;
+                yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
+                g_yaw.store(yaw);
+                changed = true;
+            } else if (ang >= -160.0f && ang <= -110.0f) {   // mirror: back-left, clockwise, peak at -135
+                const float d = 1.0f - fabsf(ang + 135.0f) / 25.0f;
+                const float k = d * d * (3.0f - 2.0f * d);
+                float yaw = g_yaw.load() + 70.0f * k * dt;
+                yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
+                g_yaw.store(yaw);
+                changed = true;
+            }
+        }
         if (fabsf(rx) > 0.15f) {
             float yaw = g_yaw.load() + rx * 140.0f * dt;
             yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
