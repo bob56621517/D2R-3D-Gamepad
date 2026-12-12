@@ -33,13 +33,17 @@ constexpr float kDist = 45.0f;           // default camera-to-pivot distance (wo
 constexpr float kPitch = 22.0f;          // default pitch (deg)
 // Pad-only view range. The stick position picks a point inside this range; the
 // mouse keeps the original -85..60 limits and is not involved in this mapping.
-constexpr float kPadPMin = -27.0f, kPadPMax = 47.0f;   // pad pitch range (both ends measured in game)
+constexpr float kPadPMin = -27.0f, kPadPMax = 32.0f;   // viewable pad pitch range
 // Pad distance follows a straight line through the two measured stops.
 constexpr float kPadDistMin = 3.5f;
 constexpr float kPadPA = -27.0f, kPadDA = 3.5f;
 constexpr float kPadPB =  22.0f, kPadDB = 45.0f;
 constexpr float kPadT0 = (kPitch - kPadPMin) / (kPadPMax - kPadPMin);   // knob position of the default view
 constexpr float kPadRate = 1.0f;   // knob units per second; releasing keeps the current view
+// Pitch range the view may rest at after the stick is released (viewable goes wider).
+constexpr float kPadHoldPMin = -17.0f, kPadHoldPMax = 22.0f;
+constexpr float kPadHoldTMin = (kPadHoldPMin - kPadPMin) / (kPadPMax - kPadPMin);
+constexpr float kPadHoldTMax = (kPadHoldPMax - kPadPMin) / (kPadPMax - kPadPMin);
 constexpr float kHeight = 6.0f;          // pivot lift above the ground look-at point (world up)
 constexpr float kShadowSlope = 0.5f;     // min downward slope of shadow-fit rays
 constexpr bool  kWheelSwallow = true;    // don't pass the wheel to the game while on
@@ -365,6 +369,13 @@ void PollGamepad() {
         }
         if (fabsf(ry) > 0.15f) {   // move the view knob; releasing keeps the current view
             const float t = std::clamp(g_padT.load() - ry * kPadRate * dt, 0.0f, 1.0f);
+            g_padT.store(t);
+            const float pitch = kPadPMin + t * (kPadPMax - kPadPMin);
+            g_pitch.store(pitch);
+            g_dist.store(std::max(kPadDistMin, kPadDA + (pitch - kPadPA) * (kPadDB - kPadDA) / (kPadPB - kPadPA)));
+            changed = true;
+        } else if (g_padT.load() < kPadHoldTMin || g_padT.load() > kPadHoldTMax) {
+            const float t = std::clamp(g_padT.load(), kPadHoldTMin, kPadHoldTMax);
             g_padT.store(t);
             const float pitch = kPadPMin + t * (kPadPMax - kPadPMin);
             g_pitch.store(pitch);
