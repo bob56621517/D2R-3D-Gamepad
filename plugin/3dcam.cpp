@@ -30,8 +30,11 @@ namespace {
 // Defaults
 constexpr float kFov = 60.0f;            // perspective vertical FOV (deg)
 constexpr float kDist = 45.0f;           // default camera-to-pivot distance (world units); the wheel changes it
-constexpr float kPitch = 22.0f;          // default pitch (deg)
-constexpr float kMinPitch = 10.0f;       // lower pitches put the eye near the ground and clip terrain
+constexpr float kPitch = 22.0f;          // default pitch (deg), as upstream
+// Pad-only view range. The stick position picks a point inside this range; the
+// mouse keeps the original -85..60 limits and is not involved in this mapping.
+constexpr float kPadPMin = -85.0f, kPadPMax = 60.0f;   // match the upstream mouse limits
+constexpr float kPadU0 = (kPitch - kPadPMin) / (kPadPMax - kPadPMin);
 constexpr float kHeight = 6.0f;          // pivot lift above the ground look-at point (world up)
 constexpr float kShadowSlope = 0.5f;     // min downward slope of shadow-fit rays
 constexpr bool  kWheelSwallow = true;    // don't pass the wheel to the game while on
@@ -272,7 +275,7 @@ LRESULT CALLBACK MouseProc(int code, WPARAM w, LPARAM l) {
             float yaw = g_yaw.load() + dx * 0.25f;
             yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
             g_yaw.store(yaw);
-            g_pitch.store(std::clamp(g_pitch.load() + dy * 0.15f, kMinPitch, 90.0f));
+            g_pitch.store(std::clamp(g_pitch.load() + dy * 0.15f, -85.0f, 60.0f));   // original mouse limits
             g_gen.fetch_add(1);
         }
     } else if (code == HC_ACTION && w == WM_MBUTTONUP) g_mmbDown = false;
@@ -336,18 +339,40 @@ void InstallGamepadHook() {
 }
 
 void PollGamepad() {
-    if (!g_origXInput || !g_enabled.load()) return;
+    if (!g_origXInput) return;
     XINPUT_STATE st{};
     if (g_origXInput(0, &st) != ERROR_SUCCESS) return;
-    const float rx = (float)st.Gamepad.sThumbRX / 32767.0f;
-    if (fabsf(rx) < 0.15f) return;
     const DWORD now = GetTickCount();
     const float dt = std::min(g_lastPadTick ? (now - g_lastPadTick) / 1000.0f : 0.016f, 0.1f);
     g_lastPadTick = now;
-    float yaw = g_yaw.load() + rx * 140.0f * dt;
-    yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
-    g_yaw.store(yaw);
-    g_gen.fetch_add(1);
+    const float rx = (float)st.Gamepad.sThumbRX / 32767.0f;
+    const float ry = (float)st.Gamepad.sThumbRY / 32767.0f;
+    if (g_enabled.load()) {
+        bool changed = false;
+        if (fabsf(rx) > 0.15f) {
+            float yaw = g_yaw.load() + rx * 140.0f * dt;
+            yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
+            g_yaw.store(yaw);
+            changed = true;
+        }
+        if (fabsf(ry) > 0.15f) {   // absolute: the stick position selects a point in the pad range
+            const float u = std::clamp((1.0f - ry) * 0.5f, 0.0f, 1.0f);
+            g_pitch.store(kPadPMin + u * (kPadPMax - kPadPMin));
+            g_dist.store(kDist * powf(12.0f, u - kPadU0));
+            changed = true;
+        }
+        if (changed) g_gen.fetch_add(1);
+    }
+    // calibration log: sample the current view every 1.5 s
+    static DWORD lastPadLog = 0;
+    if (g_ctx && now - lastPadLog > 1500) {
+        lastPadLog = now;
+        const float u = std::clamp((1.0f - ry) * 0.5f, 0.0f, 1.0f);
+        char b[128];
+        snprintf(b, sizeof b, "pad: ry=%.2f u=%.3f pitch=%.1f dist=%.1f",
+                 ry, u, g_pitch.load(), g_dist.load());
+        g_ctx->LogInfo(b);
+    }
 }
 
 // Mouse hook + F12 polling. F12 runs outside the game thread, so it only logs.
