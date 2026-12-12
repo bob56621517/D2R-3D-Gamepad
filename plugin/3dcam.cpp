@@ -38,6 +38,8 @@ constexpr float kPadPMin = -27.0f, kPadPMax = 47.0f;   // pad pitch range (both 
 constexpr float kPadDistMin = 3.5f;
 constexpr float kPadPA = -27.0f, kPadDA = 3.5f;
 constexpr float kPadPB =  22.0f, kPadDB = 45.0f;
+constexpr float kPadT0 = (kPitch - kPadPMin) / (kPadPMax - kPadPMin);   // knob position of the default view
+constexpr float kPadRate = 1.0f;   // knob units per second; releasing keeps the current view
 constexpr float kHeight = 6.0f;          // pivot lift above the ground look-at point (world up)
 constexpr float kShadowSlope = 0.5f;     // min downward slope of shadow-fit rays
 constexpr bool  kWheelSwallow = true;    // don't pass the wheel to the game while on
@@ -51,6 +53,7 @@ HMODULE g_self = nullptr;
 using XInputGetStateFn = DWORD (WINAPI*)(DWORD, XINPUT_STATE*);
 XInputGetStateFn g_origXInput = nullptr;
 DWORD g_lastPadTick = 0;
+std::atomic<float> g_padT{kPadT0};
 const char* g_padDiag = "not attempted";
 
 constexpr uint64_t RVA_CAMCOPY = 0x7BBDA0, RVA_COPY_CALL = 0x7BDA2E;   // camera operator=
@@ -291,6 +294,7 @@ void ResetView() {
     g_yaw.store(0.0f);
     g_pitch.store(kPitch);
     g_dist.store(kDist);
+    g_padT.store(kPadT0);
 }
 
 const char* Toggle() {
@@ -359,9 +363,10 @@ void PollGamepad() {
             g_yaw.store(yaw);
             changed = true;
         }
-        if (fabsf(ry) > 0.15f) {   // absolute: the stick position selects a point in the pad range
-            const float u = std::clamp((1.0f - ry) * 0.5f, 0.0f, 1.0f);
-            const float pitch = kPadPMin + u * (kPadPMax - kPadPMin);
+        if (fabsf(ry) > 0.15f) {   // move the view knob; releasing keeps the current view
+            const float t = std::clamp(g_padT.load() - ry * kPadRate * dt, 0.0f, 1.0f);
+            g_padT.store(t);
+            const float pitch = kPadPMin + t * (kPadPMax - kPadPMin);
             g_pitch.store(pitch);
             g_dist.store(std::max(kPadDistMin, kPadDA + (pitch - kPadPA) * (kPadDB - kPadDA) / (kPadPB - kPadPA)));
             changed = true;
@@ -372,10 +377,9 @@ void PollGamepad() {
     static DWORD lastPadLog = 0;
     if (g_ctx && now - lastPadLog > 1500) {
         lastPadLog = now;
-        const float u = std::clamp((1.0f - ry) * 0.5f, 0.0f, 1.0f);
         char b[128];
-        snprintf(b, sizeof b, "pad: ry=%.2f u=%.3f pitch=%.1f dist=%.1f",
-                 ry, u, g_pitch.load(), g_dist.load());
+        snprintf(b, sizeof b, "pad: ry=%.2f t=%.3f pitch=%.1f dist=%.1f",
+                 ry, g_padT.load(), g_pitch.load(), g_dist.load());
         g_ctx->LogInfo(b);
     }
 }
