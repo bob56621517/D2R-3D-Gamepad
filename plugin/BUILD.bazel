@@ -24,6 +24,7 @@ windows_resource(
     deps = [
         ":plugin_manifest",
         "//plugin/third_party/sdk:sdk",
+        "//standalone/third_party/minhook",
     ],
 ) for plugin in [
     "3dcam",
@@ -43,8 +44,14 @@ pkg_files(
 # The plugins are built against the MIT-licensed PluginSDK headers.
 pkg_files(
     name = "dist_licenses",
-    srcs = ["//plugin/third_party/sdk:LICENSE"],
-    renames = {"//plugin/third_party/sdk:LICENSE": "LICENSE-PluginSDK.txt"},
+    srcs = [
+        "//plugin/third_party/sdk:LICENSE",
+        "//standalone/third_party/minhook:LICENSE.txt",
+    ],
+    renames = {
+        "//plugin/third_party/sdk:LICENSE": "LICENSE-PluginSDK.txt",
+        "//standalone/third_party/minhook:LICENSE.txt": "LICENSE-MinHook.txt",
+    },
 )
 
 pkg_zip(

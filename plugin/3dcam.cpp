@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#include <xinput.h>
 
 #include <algorithm>
 #include <atomic>
@@ -18,6 +19,7 @@
 
 #include <D2RLPlugin/context.h>
 #include <D2RLPlugin/lifecycle.h>
+#include <MinHook.h>
 
 #pragma intrinsic(_ReturnAddress)
 
@@ -29,6 +31,7 @@ namespace {
 constexpr float kFov = 60.0f;            // perspective vertical FOV (deg)
 constexpr float kDist = 45.0f;           // default camera-to-pivot distance (world units); the wheel changes it
 constexpr float kPitch = 22.0f;          // default pitch (deg)
+constexpr float kMinPitch = 10.0f;       // lower pitches put the eye near the ground and clip terrain
 constexpr float kHeight = 6.0f;          // pivot lift above the ground look-at point (world up)
 constexpr float kShadowSlope = 0.5f;     // min downward slope of shadow-fit rays
 constexpr bool  kWheelSwallow = true;    // don't pass the wheel to the game while on
@@ -36,6 +39,13 @@ constexpr bool  kWheelSwallow = true;    // don't pass the wheel to the game whi
 const PluginContext* g_ctx = nullptr;
 uintptr_t g_base = 0;
 HMODULE g_self = nullptr;
+
+// Gamepad: Xbox layout through XInput. The game reads the pad via XINPUT9_1_0.dll;
+// we rotate the left stick by the camera yaw so "push up" stays "up on screen".
+using XInputGetStateFn = DWORD (WINAPI*)(DWORD, XINPUT_STATE*);
+XInputGetStateFn g_origXInput = nullptr;
+DWORD g_lastPadTick = 0;
+const char* g_padDiag = "not attempted";
 
 constexpr uint64_t RVA_CAMCOPY = 0x7BBDA0, RVA_COPY_CALL = 0x7BDA2E;   // camera operator=
 constexpr uint64_t RVA_GETPROJ = 0xED67A0, RVA_VIEWREBUILD = 0xED70A0, RVA_RAYBUILD = 0xED62B0,
@@ -262,7 +272,7 @@ LRESULT CALLBACK MouseProc(int code, WPARAM w, LPARAM l) {
             float yaw = g_yaw.load() + dx * 0.25f;
             yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
             g_yaw.store(yaw);
-            g_pitch.store(std::clamp(g_pitch.load() + dy * 0.15f, -85.0f, 60.0f));
+            g_pitch.store(std::clamp(g_pitch.load() + dy * 0.15f, kMinPitch, 90.0f));
             g_gen.fetch_add(1);
         }
     } else if (code == HC_ACTION && w == WM_MBUTTONUP) g_mmbDown = false;
@@ -275,6 +285,11 @@ const char* Toggle() {
     if (!g_hooksOk) return "3dcam: unavailable - the camera hooks did not install (see log)";
     const bool on = !g_enabled.load();
     g_enabled.store(on);
+    if (!on) {   // reset so the next F12 starts from the stock view again
+        g_yaw.store(0.0f);
+        g_pitch.store(kPitch);
+        g_dist.store(kDist);
+    }
     g_gen.fetch_add(1);
     if (on && !g_master.load()) return "3dcam ON - waiting for the world camera (enter a game)";
     return on ? "3dcam ON (mouse wheel = zoom, middle mouse drag = orbit)" : "3dcam OFF";
@@ -285,6 +300,56 @@ ConsoleCommandResult __cdecl Cmd3dcam(D2R::Game::Client*, const ConsoleCommandCo
     return ConsoleCommandResult::Handled;
 }
 
+// Gamepad
+DWORD WINAPI HookXInputGetState(DWORD idx, XINPUT_STATE* st) {
+    if (!g_origXInput) return ERROR_DEVICE_NOT_CONNECTED;
+    const DWORD r = g_origXInput(idx, st);
+    if (r != ERROR_SUCCESS || !st || idx != 0 || !g_enabled.load()) return r;
+    // The game uses the right stick's Y for its own zoom; it fights the 3D camera.
+    st->Gamepad.sThumbRY = 0;
+    const float yaw = g_yaw.load() * 3.14159265358979f / 180.0f;
+    if (fabsf(yaw) < 1e-4f) return r;
+    const float sx = (float)st->Gamepad.sThumbLX, sy = (float)st->Gamepad.sThumbLY;
+    const float len = sqrtf(sx * sx + sy * sy);
+    if (len < 2000.0f) return r;   // inside the stick deadzone
+    // Screen-space rotation only. The game's own stick-to-world mapping does not
+    // depend on our camera pitch, so no sin(pitch) correction is needed.
+    const float c = cosf(yaw), s = sinf(yaw);
+    st->Gamepad.sThumbLX = (SHORT)std::clamp(c * sx + s * sy, -32768.0f, 32767.0f);
+    st->Gamepad.sThumbLY = (SHORT)std::clamp(-s * sx + c * sy, -32768.0f, 32767.0f);
+    return r;
+}
+
+void InstallGamepadHook() {
+    HMODULE xi = GetModuleHandleW(L"XINPUT9_1_0.dll");
+    if (!xi) xi = LoadLibraryW(L"XINPUT9_1_0.dll");
+    if (!xi) { g_padDiag = "XINPUT9_1_0.dll not loaded"; return; }
+    auto* target = GetProcAddress(xi, "XInputGetState");
+    if (!target) { g_padDiag = "XInputGetState not exported"; return; }
+    if (MH_Initialize() != MH_OK) { g_padDiag = "MH_Initialize failed"; return; }
+    if (MH_CreateHook((LPVOID)target, (LPVOID)&HookXInputGetState, (LPVOID*)&g_origXInput) != MH_OK) {
+        g_padDiag = "MH_CreateHook failed";
+        return;
+    }
+    if (MH_EnableHook((LPVOID)target) != MH_OK) { g_padDiag = "MH_EnableHook failed"; return; }
+    g_padDiag = "ok";
+}
+
+void PollGamepad() {
+    if (!g_origXInput || !g_enabled.load()) return;
+    XINPUT_STATE st{};
+    if (g_origXInput(0, &st) != ERROR_SUCCESS) return;
+    const float rx = (float)st.Gamepad.sThumbRX / 32767.0f;
+    if (fabsf(rx) < 0.15f) return;
+    const DWORD now = GetTickCount();
+    const float dt = std::min(g_lastPadTick ? (now - g_lastPadTick) / 1000.0f : 0.016f, 0.1f);
+    g_lastPadTick = now;
+    float yaw = g_yaw.load() + rx * 140.0f * dt;
+    yaw -= 360.0f * floorf((yaw + 180.0f) / 360.0f);
+    g_yaw.store(yaw);
+    g_gen.fetch_add(1);
+}
+
 // Mouse hook + F12 polling. F12 runs outside the game thread, so it only logs.
 DWORD WINAPI MouseThread(void*) {
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, g_self, 0);
@@ -293,6 +358,7 @@ DWORD WINAPI MouseThread(void*) {
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
         if (m.message == WM_TIMER) {
+            PollGamepad();
             const bool f12 = GameFocused() && (GetAsyncKeyState(VK_F12) & 0x8000);
             if (f12 && !f12Was && g_ctx) g_ctx->LogInfo(Toggle());
             f12Was = f12;
@@ -312,7 +378,7 @@ DWORD WINAPI MouseThread(void*) {
 }  // namespace
 
 static const PluginInfo g_info = {
-    PluginInfoSize, D2RL_PLUGIN_API_VERSION, "d2r-3d-3dcam", "3dcam", "1.0.0", "Tandanu",
+    PluginInfoSize, D2RL_PLUGIN_ABI_VERSION, "d2r-3d-3dcam", "3dcam", "1.0.0", "Tandanu",
     "Perspective 3D camera with orbit, zoom, corrected targeting and shadow fit. Press F12 to enable.",
     PluginFlags::Shared | PluginFlags::NativeHooks, {0, 0, 0, 0},
 };
@@ -334,6 +400,10 @@ D2RL_PLUGIN_EXPORT bool D2RLoaderLoadPlugin(const PluginContext* ctx) noexcept {
     snprintf(b, sizeof b, "3dcam loaded: camCopy=%s getProj=%s viewRebuild=%s rayBuild=%s%s", hc ? "ok" : "FAIL", h1 ? "ok" : "FAIL", h2 ? "ok" : "FAIL", h3 ? "ok" : "FAIL",
              h3 ? "" : " (targeting + shadow fit unavailable)");
     ctx->LogInfo(b);
+    InstallGamepadHook();
+    char pb[128];
+    snprintf(pb, sizeof pb, "3dcam: gamepad hook %s (%s)", g_origXInput ? "installed" : "NOT installed", g_padDiag);
+    ctx->LogInfo(pb);
     if (HANDLE h = CreateThread(nullptr, 0, MouseThread, nullptr, 0, &g_mouseThreadId)) CloseHandle(h);
     if (!ctx->RegisterConsoleCommand("3dcam", &Cmd3dcam, "3dcam - switch the perspective 3D camera on/off")) ctx->LogError("3dcam: could not register the console command");
     return true;
