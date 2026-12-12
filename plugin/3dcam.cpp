@@ -41,7 +41,7 @@ constexpr float kPadPB =  22.0f, kPadDB = 45.0f;
 constexpr float kPadT0 = (kPitch - kPadPMin) / (kPadPMax - kPadPMin);   // knob position of the default view
 constexpr float kPadRate = 1.0f;   // knob units per second; releasing keeps the current view
 // Pitch range the view may rest at after the stick is released (viewable goes wider).
-constexpr float kPadHoldPMin = -17.0f, kPadHoldPMax = 22.0f;
+constexpr float kPadHoldPMin = -23.0f, kPadHoldPMax = 17.0f;
 constexpr float kPadHoldTMin = (kPadHoldPMin - kPadPMin) / (kPadPMax - kPadPMin);
 constexpr float kPadHoldTMax = (kPadHoldPMax - kPadPMin) / (kPadPMax - kPadPMin);
 constexpr float kHeight = 6.0f;          // pivot lift above the ground look-at point (world up)
@@ -58,6 +58,7 @@ using XInputGetStateFn = DWORD (WINAPI*)(DWORD, XINPUT_STATE*);
 XInputGetStateFn g_origXInput = nullptr;
 DWORD g_lastPadTick = 0;
 std::atomic<float> g_padT{kPadT0};
+bool g_padArmed = false;   // true after the stick moved the knob and until it settles
 const char* g_padDiag = "not attempted";
 
 constexpr uint64_t RVA_CAMCOPY = 0x7BBDA0, RVA_COPY_CALL = 0x7BDA2E;   // camera operator=
@@ -299,6 +300,7 @@ void ResetView() {
     g_pitch.store(kPitch);
     g_dist.store(kDist);
     g_padT.store(kPadT0);
+    g_padArmed = false;
 }
 
 const char* Toggle() {
@@ -350,6 +352,12 @@ void InstallGamepadHook() {
     g_padDiag = "ok";
 }
 
+void ApplyPadView(float t) {
+    const float pitch = kPadPMin + t * (kPadPMax - kPadPMin);
+    g_pitch.store(pitch);
+    g_dist.store(std::max(kPadDistMin, kPadDA + (pitch - kPadPA) * (kPadDB - kPadDA) / (kPadPB - kPadPA)));
+}
+
 void PollGamepad() {
     if (!g_origXInput) return;
     XINPUT_STATE st{};
@@ -367,19 +375,19 @@ void PollGamepad() {
             g_yaw.store(yaw);
             changed = true;
         }
-        if (fabsf(ry) > 0.15f) {   // move the view knob; releasing keeps the current view
+        if (fabsf(ry) > 0.15f) {   // the stick moves the knob
             const float t = std::clamp(g_padT.load() - ry * kPadRate * dt, 0.0f, 1.0f);
             g_padT.store(t);
-            const float pitch = kPadPMin + t * (kPadPMax - kPadPMin);
-            g_pitch.store(pitch);
-            g_dist.store(std::max(kPadDistMin, kPadDA + (pitch - kPadPA) * (kPadDB - kPadDA) / (kPadPB - kPadPA)));
+            g_padArmed = true;
+            ApplyPadView(t);
             changed = true;
-        } else if (g_padT.load() < kPadHoldTMin || g_padT.load() > kPadHoldTMax) {
-            const float t = std::clamp(g_padT.load(), kPadHoldTMin, kPadHoldTMax);
+        } else if (g_padArmed) {   // half-speed glide back into the rest window
+            float t = g_padT.load();
+            if (t < kPadHoldTMin) t = std::min(t + kPadRate * 0.5f * dt, kPadHoldTMin);
+            else if (t > kPadHoldTMax) t = std::max(t - kPadRate * 0.5f * dt, kPadHoldTMax);
             g_padT.store(t);
-            const float pitch = kPadPMin + t * (kPadPMax - kPadPMin);
-            g_pitch.store(pitch);
-            g_dist.store(std::max(kPadDistMin, kPadDA + (pitch - kPadPA) * (kPadDB - kPadDA) / (kPadPB - kPadPA)));
+            ApplyPadView(t);
+            if (t >= kPadHoldTMin && t <= kPadHoldTMax) g_padArmed = false;
             changed = true;
         }
         if (changed) g_gen.fetch_add(1);
