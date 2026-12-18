@@ -76,6 +76,172 @@ const uint8_t kSigGetProj[16]     = {0x48,0x8B,0xC4,0x53,0x48,0x81,0xEC,0x80,0x0
 const uint8_t kSigViewRebuild[16] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x81,0xEC,0xB0,0x00};
 const uint8_t kSigRayBuild[16]    = {0x48,0x8B,0xC4,0x48,0x89,0x58,0x08,0x48,0x89,0x70,0x10,0x55,0x57,0x41,0x56,0x48};
 
+// State
+std::atomic<bool> g_enabled{false};
+std::atomic<float> g_dist{kDist}, g_pitch{kPitch}, g_yaw{0.0f};
+std::atomic<uint32_t> g_gen{1};
+std::atomic<uintptr_t> g_master{0};
+
+// Automap rotation. The game draws the automap through the D2Prism UI command
+// list: sprite commands are queued while widget draw runs, then processed later
+// in the frame. Sprite commands all end up in the vertex builder 0xF8CE10,
+// which turns the command rect into 4 screen-space vertices (x, y, w, u, v)
+// and submits them. We hook it and, for sprites queued by the automap draw
+// functions, rotate the 4 vertices around the map center by the camera yaw.
+constexpr uint64_t RVA_ARMAP_TILES = 0xD6F10, RVA_ARMAP_MARKER = 0xD6DB0,
+                   RVA_SPRITE_QUAD = 0xF8CE10, RVA_APPEND_CMD = 0x64C440,
+                   RVA_BUILD_VERTS = 0x107D860, RVA_SUBMIT_VERTS = 0xF11AE0;
+const uint8_t kSigArmapTiles[16]  = {0x48,0x89,0x5C,0x24,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57};
+const uint8_t kSigArmapMarker[16] = {0x83,0xFA,0xFF,0x0F,0x84,0x4B,0x01,0x00,0x00,0x55,0x48,0x8D,0x6C,0x24,0xF0,0x48};
+const uint8_t kSigSpriteQuad[16]  = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x7C,0x24,0x20,0x55,0x48,0x8D,0x6C,0x24,0xB1};
+const uint8_t kSigAppendCmd[16]   = {0x4C,0x8B,0xDC,0x49,0x89,0x5B,0x18,0x49,0x89,0x6B,0x20,0x56,0x57,0x41,0x56,0x48};
+
+using ArmapTilesFn  = void (*)(int tilesetId, void* sorted, void* state, void* colors);
+using ArmapMarkerFn = void (*)(uint64_t pos, int type, float scale);
+using SpriteQuadFn  = void (*)(void* state, const uint8_t* cmd, void* frame, int w, int h);
+using AppendCmdFn   = void* (*)(void* list, void* end, const uint8_t* begin, const uint8_t* endCmd);
+using BuildVertsFn  = void (*)(void* ctx70, void* out, const void* verts, int bytes, uint32_t a5, uint32_t a6);
+using SubmitVertsFn = void (*)(void* renderer, void* zero, void* pipe, void* data, uint32_t a5, uint32_t a6);
+
+ArmapTilesFn  OrigArmapTiles;
+ArmapMarkerFn OrigArmapMarker;
+SpriteQuadFn  OrigSpriteQuad;
+AppendCmdFn   OrigAppendCmd;
+BuildVertsFn  g_buildVerts;
+SubmitVertsFn g_submitVerts;
+
+std::atomic<int> g_armCenterX{0}, g_armCenterY{0};
+std::atomic<bool> g_armCenterOk{false};
+SRWLOCK g_armSpriteLock = SRWLOCK_INIT;
+constexpr int kMaxArmSprites = 4096;
+uintptr_t g_armTileSprites[kMaxArmSprites];
+int g_armTileSpriteCount = 0;
+uintptr_t g_armIconSprites[kMaxArmSprites];
+int g_armIconSpriteCount = 0;
+thread_local int t_armapMark = 0;   // 0 = none, 1 = automap terrain tile, 2 = automap icon/marker
+
+void RememberAutoMapSprite(uintptr_t sp, bool icon) {
+    if (!sp) return;
+    AcquireSRWLockExclusive(&g_armSpriteLock);
+    uintptr_t* arr = icon ? g_armIconSprites : g_armTileSprites;
+    int& count = icon ? g_armIconSpriteCount : g_armTileSpriteCount;
+    bool exists = false;
+    for (int i = 0; i < count; ++i) if (arr[i] == sp) { exists = true; break; }
+    if (!exists && count < kMaxArmSprites) arr[count++] = sp;
+    ReleaseSRWLockExclusive(&g_armSpriteLock);
+}
+
+bool IsAutoMapSprite(uintptr_t sp, bool icon) {
+    bool found = false;
+    AcquireSRWLockShared(&g_armSpriteLock);
+    const uintptr_t* arr = icon ? g_armIconSprites : g_armTileSprites;
+    const int count = icon ? g_armIconSpriteCount : g_armTileSpriteCount;
+    for (int i = 0; i < count; ++i) if (arr[i] == sp) { found = true; break; }
+    ReleaseSRWLockShared(&g_armSpriteLock);
+    return found;
+}
+
+void HookArmapTiles(int tilesetId, void* sorted, uint8_t* state, void* colors) {
+    if (state) {
+        g_armCenterX.store(*(const int*)(state + 0x28));
+        g_armCenterY.store(*(const int*)(state + 0x2C));
+        g_armCenterOk.store(true);
+    }
+    const int prev = t_armapMark;
+    t_armapMark = 1;
+    OrigArmapTiles(tilesetId, sorted, state, colors);
+    t_armapMark = prev;
+}
+
+void HookArmapMarker(uint64_t pos, int type, float scale) {
+    const int prev = t_armapMark;
+    t_armapMark = 2;
+    OrigArmapMarker(pos, type, scale);
+    t_armapMark = prev;
+}
+
+void* HookAppendCmd(void* list, void* end, const uint8_t* begin, const uint8_t* endCmd) {
+    if (t_armapMark && begin && endCmd && endCmd - begin >= 0x50) {
+        const uintptr_t sp = *(const uintptr_t*)(begin + 0x48);
+        RememberAutoMapSprite(sp, t_armapMark == 2);
+    }
+    return OrigAppendCmd(list, end, begin, endCmd);
+}
+
+struct UiVtx { float x, y, w, u, v; };
+
+void DrawRotatedQuad(void* state, const uint8_t* cmd, void* frame, int w, int h, float yawDeg, bool deform) {
+    const float halfW = (float)w * 0.5f, halfH = (float)h * 0.5f;
+    const float x0 = halfW - *(const float*)(cmd + 0x0C);
+    const float x1 = halfW - *(const float*)(cmd + 0x04);
+    const float y0 = halfH + *(const float*)(cmd + 0x08);
+    const float y1 = halfH + *(const float*)(cmd + 0x10);
+    const float u0 = *(const float*)(cmd + 0x1C), u1 = *(const float*)(cmd + 0x14);
+    const float v0 = *(const float*)(cmd + 0x18), v1 = *(const float*)(cmd + 0x20);
+    const float px = halfW - (float)g_armCenterX.load();
+    const float py = halfH + (float)g_armCenterY.load();
+    // The automap is a fixed 2:1 dimetric (isometric-like) projection of the
+    // ground plane: map (X,Y) -> screen (u = X - Y, v = 0.5 * (X + Y)). To turn
+    // the map in the ground plane by the camera yaw and keep that projection,
+    // the screen-space transform is A * R(-yaw) * A^-1, not a plain rotation:
+    //   [ cos(yaw)     2*sin(yaw) ]
+    //   [ -0.5*sin(yaw) cos(yaw)  ]
+    // dx/dy here are UI-space offsets (x right, y down), so dx = -(vx - px).
+    const float a = yawDeg * 3.14159265f / 180.0f;
+    const float cs = cosf(a), sn = sinf(a);
+    float cx[4] = {x0, x1, x0, x1};
+    float cy[4] = {y0, y0, y1, y1};
+    if (deform) {
+        for (int i = 0; i < 4; ++i) {
+            const float dx = -(cx[i] - px), dy = cy[i] - py;
+            const float rdx = cs * dx + 2.0f * sn * dy;
+            const float rdy = -0.5f * sn * dx + cs * dy;
+            cx[i] = px - rdx;
+            cy[i] = py + rdy;
+        }
+    } else {
+        // Map UI icons and unit markers: move with the rotated map centre, but
+        // keep the sprite upright and undistorted.
+        const float mx = (x0 + x1) * 0.5f, my = (y0 + y1) * 0.5f;
+        const float dx = -(mx - px), dy = my - py;
+        const float rdx = cs * dx + 2.0f * sn * dy;
+        const float rdy = -0.5f * sn * dx + cs * dy;
+        const float ox = (px - rdx) - mx, oy = (py + rdy) - my;
+        for (int i = 0; i < 4; ++i) { cx[i] += ox; cy[i] += oy; }
+    }
+    const UiVtx v[4] = {
+        {cx[0], cy[0], 1.0f, u0, v0},
+        {cx[1], cy[1], 1.0f, u1, v0},
+        {cx[2], cy[2], 1.0f, u0, v1},
+        {cx[3], cy[3], 1.0f, u1, v1},
+    };
+    uint8_t out[0x20] = {};
+    g_buildVerts((uint8_t*)state + 0x70, out, v, 0x50, 0x100, 0);
+    const uint32_t a5 = *(const uint32_t*)(out + 0x10);
+    const uint32_t a6 = *(const uint32_t*)(out + 0x14);
+    void* renderer = *(void**)frame;
+    void* pipe = *(void**)((uint8_t*)state + 0xC0);
+    g_submitVerts(renderer, nullptr, pipe, *(void**)out, a5, a6);
+}
+
+void HookSpriteQuad(void* state, const uint8_t* cmd, void* frame, int w, int h) {
+    if (g_enabled.load() && cmd && state && frame && g_armCenterOk.load()) {
+        const float yaw = g_yaw.load();
+        if (fabsf(yaw) > 0.01f) {
+            const uintptr_t sp = *(const uintptr_t*)(cmd + 0x48);
+            if (sp && IsAutoMapSprite(sp, false)) {
+                DrawRotatedQuad(state, cmd, frame, w, h, yaw, true);
+                return;
+            }
+            if (sp && IsAutoMapSprite(sp, true)) {
+                DrawRotatedQuad(state, cmd, frame, w, h, yaw, false);
+                return;
+            }
+        }
+    }
+    OrigSpriteQuad(state, cmd, frame, w, h);
+}
+
 constexpr size_t C_VIEW = 0x10, C_INVVIEW = 0x50, C_PROJ = 0x90, C_LOOKAT = 0x11C, C_LOOKAT_OK = 0x128,
                  C_EXTW = 0x148, C_EXTH = 0x14C, C_VPW = 0x150, C_VPH = 0x154, C_NEAR = 0x158,
                  C_TYPE = 0x168, C_PDIRTY = 0x170, C_VDIRTY = 0x171;
@@ -119,12 +285,6 @@ void AxisRot4(float* M, float ux, float uy, float uz, float t) {   // rotation a
                          0, 0, 0, 1};
     memcpy(M, R, sizeof R);
 }
-
-// State
-std::atomic<bool> g_enabled{false};
-std::atomic<float> g_dist{kDist}, g_pitch{kPitch}, g_yaw{0.0f};
-std::atomic<uint32_t> g_gen{1};
-std::atomic<uintptr_t> g_master{0};
 
 struct Cam { uintptr_t ptr; float proj0[16]; float extW, extH, nearZ; int type; bool haveBase, written; uint32_t lastGen; float lookSign; };
 SRWLOCK g_camLock = SRWLOCK_INIT;
@@ -515,6 +675,16 @@ D2RL_PLUGIN_EXPORT bool D2RLoaderLoadPlugin(const PluginContext* ctx) noexcept {
     snprintf(b, sizeof b, "3dcam loaded: camCopy=%s getProj=%s viewRebuild=%s rayBuild=%s%s", hc ? "ok" : "FAIL", h1 ? "ok" : "FAIL", h2 ? "ok" : "FAIL", h3 ? "ok" : "FAIL",
              h3 ? "" : " (targeting + shadow fit unavailable)");
     ctx->LogInfo(b);
+    g_buildVerts = (BuildVertsFn)(g_base + RVA_BUILD_VERTS);
+    g_submitVerts = (SubmitVertsFn)(g_base + RVA_SUBMIT_VERTS);
+    const bool ha1 = ctx->InstallInlineHook(RVA_ARMAP_TILES, kSigArmapTiles, sizeof kSigArmapTiles, (void*)&HookArmapTiles, (void**)&OrigArmapTiles);
+    const bool ha2 = ctx->InstallInlineHook(RVA_ARMAP_MARKER, kSigArmapMarker, sizeof kSigArmapMarker, (void*)&HookArmapMarker, (void**)&OrigArmapMarker);
+    const bool ha3 = ctx->InstallInlineHook(RVA_APPEND_CMD, kSigAppendCmd, sizeof kSigAppendCmd, (void*)&HookAppendCmd, (void**)&OrigAppendCmd);
+    const bool ha4 = ctx->InstallInlineHook(RVA_SPRITE_QUAD, kSigSpriteQuad, sizeof kSigSpriteQuad, (void*)&HookSpriteQuad, (void**)&OrigSpriteQuad);
+    char ab[200];
+    snprintf(ab, sizeof ab, "3dcam automap: tiles=%s marker=%s append=%s quad=%s", ha1 ? "ok" : "FAIL", ha2 ? "ok" : "FAIL",
+             ha3 ? "ok" : "FAIL", ha4 ? "ok" : "FAIL");
+    ctx->LogInfo(ab);
     InstallGamepadHook();
     char pb[128];
     snprintf(pb, sizeof pb, "3dcam: gamepad hook %s (%s)", g_origXInput ? "installed" : "NOT installed", g_padDiag);
